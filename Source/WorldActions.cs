@@ -48,7 +48,7 @@ public partial class Plugin {
         if(!self || !self.recording || !self.wire.Host || !__instance || __instance.GetComponentInParent(self.playerType))return;
         try{
             uint id=self.NetworkId(__instance);
-            if(id==0 || !self.Lookup(id))return;
+            if(id==0 || self.unheard.Contains(id) || !self.Lookup(id))return;
             self.journal.Enqueue(new SceneChange{op=Change.Health,id=id,asset=Model(__instance),health=Math.Max(0,__result),kind=Convert.ToInt32(__1)});
         }catch(Exception e){self.Logger.LogWarning(e.GetBaseException().Message);}
     }
@@ -101,8 +101,129 @@ public partial class Plugin {
         }catch(Exception ex){self.Fail(ex);}
         return false;
     }
-    static bool PlacementDebit(Component __instance){
-        return !Guest || !self.Playing || !__instance.GetComponent(self.placeType) || (int)Field(__instance,"deltaAmount")>=0;
+    static bool PlacementDebit(Component __instance,GameObject __1){
+        if(!Guest || !self.Playing || (int)Field(__instance,"deltaAmount")>=0)return true;
+        if(!__instance.GetComponent(self.placeType))self.AskUse(__instance,__1);
+        return false;
+    }
+    // Eating, drinking and putting a held item into something. The host owns
+    // both inventories, so it takes the item first. Only then does the guest
+    // get the health or boost, which the guest's own game keeps.
+    Type creditType,vitalType,boostType;
+    readonly Queue<List<Component>> heldUses=new Queue<List<Component>>();
+    bool applyingUse;
+    float nextUse;
+    Component HeldCost(Component part){
+        if(part.GetComponent(placeType))return null;
+        foreach(var cost in part.GetComponents(costType))if((int)Field(cost,"deltaAmount")<0)return cost;
+        return null;
+    }
+    static bool HeldEffect(Component __instance){
+        return !Guest || !self.Playing || self.applyingUse || !self.HeldCost(__instance);
+    }
+    void AskUse(Component cost,GameObject target){
+        try{
+            // One action can have several costs. The first one asks for all.
+            if(HeldCost(cost)!=cost || !CanRequest || heldUses.Count>=4 || Time.unscaledTime<nextUse)return;
+            int tool=HeldId(),index=CurrentAction(cost),asset=0;
+            uint id=0;
+            if(index<0)return;
+            if(cost.GetComponent(creditType)){
+                var store=target?target.GetComponent(inventoryType):null;
+                id=store?NetworkId(store):0;
+                if(id==0)return;
+                asset=Model(store);
+            }
+            nextUse=Time.unscaledTime+.15f;
+            var effects=new List<Component>(cost.GetComponents(vitalType));
+            effects.AddRange(cost.GetComponents(boostType));
+            heldUses.Enqueue(effects);
+            Request(Op.Use,w=>{w.Write(bagEpoch);w.Write(tool);w.Write(index);w.Write(id);w.Write(asset);});
+        }catch(Exception e){Fail(e);}
+    }
+    void UseReply(bool ok){
+        if(heldUses.Count==0)return;
+        var effects=heldUses.Dequeue();
+        if(!ok)return;
+        applyingUse=true;
+        // The hand can hold something else by now. These two actions need only
+        // their own settings and the player, not the item object.
+        try{foreach(var effect in effects)Call(effect,"Use",player.gameObject,null,new RaycastHit());}
+        catch(Exception e){Logger.LogWarning("Item effect: "+e.GetBaseException().Message);}
+        finally{applyingUse=false;}
+    }
+    // Amounts come from the host's own prefab, never from the guest.
+    static Dictionary<int,int> UseBill(Component[] parts,int sign){
+        if(parts.Length>8)return null;
+        var bill=new Dictionary<int,int>();
+        foreach(var part in parts){
+            int n=sign*(int)Field(part,"deltaAmount"),id=(int)Prop(Field(part,"itemPrefab"),"ItemID"),prior;
+            if(n==0)continue;
+            if(n<0 || n>1000)return null;
+            bill.TryGetValue(id,out prior);bill[id]=prior+n;
+        }
+        return bill;
+    }
+    bool HostUse(BinaryReader r){
+        if(movingItems || Time.unscaledTime<nextUse || r.ReadInt32()!=bagEpoch)return false;
+        var action=ValidAction(r.ReadInt32(),r.ReadInt32());
+        uint id=r.ReadUInt32();int asset=r.ReadInt32();
+        if(!action || action.GetComponent(placeType) || action.GetComponent(toolType))return false;
+        var spend=UseBill(action.GetComponents(costType),-1);
+        var gain=UseBill(action.GetComponents(creditType),1);
+        if(spend==null || gain==null || spend.Count==0 || (gain.Count==0)!=(id==0))return false;
+        object bag=PartnerBag,box=null;
+        Component store=null;
+        if(id!=0){
+            var wo=Lookup(id);
+            if(!wo || Despawning(wo) || wo.GetComponentInParent(playerType) || !InReach(wo))return false;
+            store=wo.GetComponent(inventoryType);
+            if(!store || Model(store)!=asset)return false;
+            box=Field(store,"inventory");
+            if(box==null || box==bag || SharesHostBag(store))return false;
+        }
+        var bagBefore=new Dictionary<int,int>();var boxBefore=new Dictionary<int,int>();
+        foreach(var line in spend){
+            int have=Amount(bag,line.Key);
+            if(have<line.Value)return false;
+            bagBefore.Add(line.Key,have);
+        }
+        long filled=box==null?0:(int)Prop(box,"TotalAmount");
+        foreach(var line in gain){
+            int have=Amount(box,line.Key);
+            filled+=line.Value;
+            if(have>int.MaxValue-line.Value || filled>int.MaxValue)return false;
+            boxBefore.Add(line.Key,have);
+        }
+        nextUse=Time.unscaledTime+.08f;
+        movingItems=true;depositInventory=box;depositConsumed=false;
+        bool given=false;
+        try{
+            foreach(var line in spend){
+                Call(bag,"ChangeAmount",line.Key,-line.Value,false);
+                if(Amount(bag,line.Key)!=bagBefore[line.Key]-line.Value)throw new InvalidOperationException("Item debit failed");
+            }
+            foreach(var line in gain){
+                // An earlier line may have finished the thing it went into.
+                if(!store || Despawning(store)){
+                    if(given)break;
+                    throw new InvalidOperationException("Target is gone");
+                }
+                given=true;
+                Call(box,"ChangeAmount",line.Key,line.Value,false);
+            }
+            return true;
+        }catch(Exception e){
+            // A recipe that already used the item must not hand it back.
+            bool spent=depositConsumed || (given && (!store || Despawning(store)));
+            depositInventory=null;
+            // Only what the target gave back may return, or items would double.
+            if(!spent && (box==null || RestoreBalances(box,boxBefore)))RestoreBalances(bag,bagBefore);
+            RepairTotal(bag);
+            if(box!=null)RepairTotal(box);
+            Logger.LogWarning("Item use "+(spent?"finished with an error: ":"rejected: ")+e.GetBaseException().Message);
+            return spent;
+        }finally{movingItems=false;depositInventory=null;depositConsumed=false;}
     }
     bool HostPlace(BinaryReader r){
         if(placementSpawns!=null || Time.unscaledTime<nextPlacement || r.ReadInt32()!=bagEpoch)return false;
@@ -206,7 +327,8 @@ public partial class Plugin {
             }
             return safeToRefund;
     }
-    void RestoreBalances(object bag,Dictionary<int,int> before){
+    bool RestoreBalances(object bag,Dictionary<int,int> before){
+            bool exact=true;
             // A native callback can throw before OR after changing its stack.
             // Re-read every balance before compensating, even on a retry.
             foreach(var line in before){
@@ -218,9 +340,10 @@ public partial class Plugin {
                     }catch(Exception ex){Logger.LogWarning("Stock refund: "+ex.GetBaseException().Message);}
                 }
                 try{
-                    if(Amount(bag,line.Key)!=line.Value)Logger.LogWarning("Stock rollback incomplete for "+line.Key);
-                }catch(Exception ex){Logger.LogWarning("Stock balance unavailable: "+ex.GetBaseException().Message);}
+                    if(Amount(bag,line.Key)!=line.Value){exact=false;Logger.LogWarning("Stock rollback incomplete for "+line.Key);}
+                }catch(Exception ex){exact=false;Logger.LogWarning("Stock balance unavailable: "+ex.GetBaseException().Message);}
             }
+            return exact;
     }
     void DropOne(int itemId){
         try{

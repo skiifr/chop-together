@@ -128,8 +128,11 @@ internal sealed partial class Invites {
         return false;
     }
     // The player clicked this friend's lobby and the plugin has switched to them.
-    public void JoinRoom(ulong id,float now){
-        time=now;requested=id;Accepted=false;deadline=nextCheck=0;
+    // A room remembered for a while can be gone. The friend's world may still
+    // be open, and a direct join needs no lobby.
+    bool remembered;
+    public void JoinRoom(ulong id,float now,bool old=false){
+        remembered=old;time=now;requested=id;Accepted=false;deadline=nextCheck=0;
         if(matchmaking!=null)Enter();
     }
     // The caller has checked both the Steam sender and the exact connect
@@ -155,7 +158,7 @@ internal sealed partial class Invites {
                 if(chosen || PartnerRoomMatches(id)){Missed=true;MissedRoom=id;}
                 return;
             }
-            requested=id;deadline=nextCheck=0;
+            requested=id;remembered=false;deadline=nextCheck=0;
             // Steam reports the inviter on a direct invitation. Anonymous clicks
             // and cold launches must match the partner's advertised room first.
             if(chosen && matchmaking!=null)Enter();
@@ -181,8 +184,14 @@ internal sealed partial class Invites {
             Watch(joining.result,Match("JoinLobby",SteamID(entering)));
         }catch(Exception e){
             if(joining!=null)joining.result.Dispose();
-            joining=null;Problem(e);
+            joining=null;RoomGone(e);
         }
+    }
+    void RoomGone(Exception e){
+        Problem(e);
+        if(!remembered)return;
+        remembered=false;
+        if(CanJoin && !hosting){Accepted=true;Info="Lobby closed · joining directly";}
     }
     void Leave(object id){try{Match("LeaveLobby",id);}catch(Exception e){Problem(e);}}
     void Drop(){
@@ -215,8 +224,9 @@ internal sealed partial class Invites {
         try{
             uint result=Convert.ToUInt32(FieldOf(data,"m_EChatRoomEnterResponse"));
             ulong id=(ulong)FieldOf(data,"m_ulSteamIDLobby");
-            if(failed || result!=1 || id==0)
-                throw new InvalidOperationException("JoinLobby result "+result+", IO failure "+failed);
+            if(failed || result!=1 || id==0){
+                Drop();RoomGone(new InvalidOperationException("JoinLobby result "+result+", IO failure "+failed));return;
+            }
             var entered=SteamID(id);
             if(!CanJoin || hosting || id!=entering){Leave(entered);return;}
             room=entered;owner=false;verifying=true;metadataDeadline=time+6;
@@ -287,7 +297,7 @@ internal sealed partial class Invites {
         // A lost callback cannot strand the menu. Retain the subscription so
         // Steam can still report a late successful join that needs cleanup.
         if(joining!=null && canJoin && now>=joinTimeout){
-            Retire(ref joining);Problem(new TimeoutException("JoinLobby timed out"));
+            Retire(ref joining);RoomGone(new TimeoutException("JoinLobby timed out"));
         }
         if(creating!=null && waiting && now>=createTimeout){
             Retire(ref creating);Problem(new TimeoutException("CreateLobby timed out"));Fallback();

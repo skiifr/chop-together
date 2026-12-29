@@ -14,7 +14,7 @@ public partial class Plugin {
     ulong asking;
     string askingName="";
     float askedAt,switchAfter,greetUntil;
-    readonly Dictionary<ulong,float> later=new Dictionary<ulong,float>();
+    readonly Dictionary<ulong,float> later=new Dictionary<ulong,float>(),stillOpen=new Dictionary<ulong,float>();
     int strangerChecks;
     // A friend's world picked in Steam, waiting for the next safe moment.
     ulong wanted,wantedRoom,missedFrom,missedRoom;
@@ -72,7 +72,7 @@ public partial class Plugin {
         if(door==null)return;
         door.Now=now;
         if(!HostIdle){
-            if(!KeepsOpen)door.Clear();
+            if(!KeepsOpen){door.Clear();stillOpen.Clear();}
             // A second friend cannot enter now.
             if(!KeepsOpen || (wire!=null && wire.Paired))asking=0;
             return;
@@ -88,7 +88,15 @@ public partial class Plugin {
         if(steam!=null && id==partnerId){greetUntil=now+10;return;}
         // In early test builds a host also greets the friend chosen last. Someone with
         // an open world is not trying to join this one.
-        if(door.World(id)!=null)return;
+        // But Steam can show a world the friend has only just left, and it takes
+        // long to repeat a request. Look again for a few seconds.
+        if(door.World(id)!=null){
+            float since;
+            if(!stillOpen.TryGetValue(id,out since) || now-since>12)stillOpen[id]=since=now;
+            if(now-since<6)door.Knock(id);
+            return;
+        }
+        stillOpen.Remove(id);
         if(Book.Allowed(id)){
             // Two approved friends can ask together. Give the first one time to
             // enter. A command from the player also goes first.
@@ -117,6 +125,16 @@ public partial class Plugin {
     void WantFriend(ulong id,ulong room){wanted=id;wantedRoom=room;}
     void WantedTick(float now,bool allowJoin){
         if(wanted==0)return;
+        bool busy=false;
+        PeerClosing(ref busy);
+        // Another join is still waiting at the menu. This click replaces it.
+        bool waiting=wire!=null && !wire.Host && !inWorld && !player && !loadingGuest && !loaded;
+        if(waiting && !wire.Paired && wanted!=partnerId && door.IsFriend(wanted)){
+            ulong next=wanted,lobby=wantedRoom;
+            Disconnect();
+            wanted=next;wantedRoom=lobby;return;
+        }
+        if(allowJoin && busy)return;
         ulong id=wanted,room=wantedRoom;
         wanted=wantedRoom=0;
         if(!door.IsFriend(id)){lobbyInfo="You can only join Steam friends";return;}
@@ -124,7 +142,8 @@ public partial class Plugin {
             PickFriend(id);
             if(room!=0)invites.JoinRoom(room,now);
             else invites.Accepted=true;
-        }else if((inWorld || player || soloLoading) && (wire==null || !wire.Paired))Remember(id,door.Name(id),room,now);
+        }else if(waiting && id!=partnerId)lobbyInfo="Cancel the current join first · F8";
+        else if((inWorld || player || soloLoading) && (wire==null || !wire.Paired))Remember(id,door.Name(id),room,now);
     }
     void Remember(ulong id,string name,ulong room,float now){
         missedPeer=id;missedRoom=room;missedName=name;missedFrom=invites.Id;missedAt=now;missedSeen=0;

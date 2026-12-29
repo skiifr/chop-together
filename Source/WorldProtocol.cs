@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 
-internal enum Op:byte {Hello,Chunk,Ack,Joined,State,Move,Buy,Craft,Pickup,Removed,Output,Result,Bye,StateAck,Scene,Tool,Place,Drag,Drop,Ping,Objectives,Trade,Bench,BuildSite,Capabilities,Story,Trigger,StackDelta,BuildHello,BuildFrame,BuildDigest,BuildReply,City,StatePage,StatePageAck,BuyReceipt,BuildDeposit,Install,ByeAck,Achievement,BuildHelp,Dialogue}
+internal enum Op:byte {Hello,Chunk,Ack,Joined,State,Move,Buy,Craft,Pickup,Removed,Output,Result,Bye,StateAck,Scene,Tool,Place,Drag,Drop,Ping,Objectives,Trade,Bench,BuildSite,Capabilities,Story,Trigger,StackDelta,BuildHello,BuildFrame,BuildDigest,BuildReply,City,StatePage,StatePageAck,BuyReceipt,BuildDeposit,Install,ByeAck,Achievement,BuildHelp,Dialogue,Use}
 // One counter per action type. World replies are reliable and ordered.
 internal struct ActionCue {
     int outstanding;
@@ -85,7 +85,7 @@ internal class Wire {
                 ReplacementProbe=true;
             if(from==0 || seq<=0 || (to!=Local && !(op==Op.Hello && !Paired && to==0)))return;
             // Check framing before advancing the sequence or changing session state.
-            if(op>Op.Dialogue)return;
+            if(op>Op.Use)return;
             switch(op){
                 case Op.Hello:case Op.Joined:case Op.StateAck:case Op.ByeAck:case Op.Bye:if(size!=26)return;break;
                 case Op.Install:
@@ -123,6 +123,7 @@ internal class Wire {
                         if(BitConverter.ToInt64(bytes,30)!=0 || bytes[38]!=0)return;
                     }else if(BitConverter.ToInt32(bytes,30)<=0 || BitConverter.ToUInt16(bytes,36)==0)return;
                     break;
+                case Op.Use:if(!Host || size!=46)return;break;
                 case Op.Story:if(Host || size<=26)return;break;
                 case Op.City:if(Host || size<34 || size>26+4096*8 || (size-26)%8!=0)return;break;
                 case Op.Achievement:if(Host || size!=30)return;break;

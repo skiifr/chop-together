@@ -115,6 +115,7 @@ public partial class Plugin:Component{
     static Plugin self;
     bool Playing=true,receivedState=true,peerStory=true,Live=true;
     bool loaded=true,loadingGuest,abandonedLoad,guestLock;
+    static bool guestOrphan;
     int snapshots=1; // states the guest has confirmed
     static bool Guest{get{return self.loaded && !self.wire.Host;}}
     object world;
@@ -140,6 +141,31 @@ public partial class Plugin:Component{
     partial void StoryPacket(BinaryReader r);
     partial void CityPacket(BinaryReader r);
     partial void AchievementPacket(BinaryReader r);
+    // Stand-ins for the scene code, which owns the names of a quest's objects.
+    readonly Dictionary<Component,uint[]> questParts=new Dictionary<Component,uint[]>();
+    readonly List<string> bound=new List<string>(),started=new List<string>();
+    void QuestIds(Component quest,out uint[] names,out int[] models){
+        models=null;
+        if(questParts.TryGetValue(quest,out names))models=names.Select(id=>(int)(id%100)).ToArray();
+    }
+    void QuestStarted(Component quest){if(questParts.ContainsKey(quest))started.Add(quest.Asset+"@"+sent);}
+    void BindQuest(Component quest,uint[] names,int[] models){bound.Add(quest.Asset+":"+string.Join(",",names)+":"+string.Join(",",models));}
+    static void QuestObjectTests(){
+        var a=new Services();var b=new Services();
+        var host=self=new Plugin(a,true);var guest=new Plugin(b,false);
+        var old=new Mission{World=5,Asset=17,owner=a};
+        host.checkpointObjects[5]=old;a.running.Add(old);b.running.Add(new Mission{World=5,Asset=17,owner=b});
+        host.StoryTick(1);guest.Receive(host.bytes);
+        Assert(guest.bound.Count==0 && host.started.Count==0,"a quest from the save brings no object names");
+        var live=new Mission{World=6,Asset=18,owner=a};
+        a.running.Add(live);host.questParts[live]=new uint[]{0x80000004,0,0x80000009};
+        self=host;host.StoryTick(2);
+        Assert(host.started.SequenceEqual(new[]{"18@"+host.sent}),"the state of the objects follows the message that starts the quest");
+        guest.Receive(host.bytes);guest.Receive(host.bytes);
+        Assert(guest.bound.SequenceEqual(new[]{"18:2147483652,0,2147483657:52,0,57"}) && b.starts==1 && !guest.storyFailed,
+            "the guest names the objects of a quest once, when it starts");
+        Assert(Enumerable.Range(0,host.bytes.Length).All(n=>Bad(host.bytes.Take(n).ToArray())),"truncated object names rejected");
+    }
     readonly List<byte[]> medals=new List<byte[]>();
     bool refuseSend;
     byte[] cityBytes;
@@ -486,6 +512,8 @@ public partial class Plugin:Component{
         guest.mod.guestLock=guest.mod.loadingGuest=true;guest.mod.Playing=guest.mod.loaded=guest.mod.receivedState=false;
         guest.Load(tutorial,house);
         Assert(guest.Steam=="","loading the host's world gives the guest none of its past achievements");
+        self=null;guestOrphan=true;bool leaked=AllowAchievement();guestOrphan=false;
+        Assert(!leaked && AllowAchievement(),"removing the plugin in the host's world keeps achievements blocked, a normal game is free");
         guest.mod.loadingGuest=false;guest.mod.loaded=guest.mod.Playing=true;
         host.mod.Playing=host.mod.peerStory=true;host.mod.snapshots=0;
         host.Tick(2);host.Earn(tutorial);host.Earn(house);host.Tick(3);
@@ -577,7 +605,7 @@ public partial class Plugin:Component{
         Console.WriteLine("PASS a world with 300 running missions still syncs its story");
     }
     static void Main(){
-        LargeWorld();
+        LargeWorld();QuestObjectTests();Logger.lines=0;
         var a=new Services();var b=new Services();
         var host=self=new Plugin(a,true);var guest=new Plugin(b,false);
         var tent=new Mission{World=5,Asset=-77,owner=a};

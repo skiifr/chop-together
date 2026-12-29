@@ -10,7 +10,7 @@ internal sealed class CompatibilityException:IOException {
 // Both peers send this on the ordered world channel after the addressed
 // greeting. No game objects, save bytes, paths, account IDs or DLC names.
 internal sealed class PeerProfile {
-    public const string ModVersion="0.5.0";
+    public const string ModVersion="0.5.1";
     public const string GameId="dd61db5a-3b27-483f-92e1-36f6bc837721";
     const int Story=1, Deltas=2, Buildings=4, Receipts=8, Pages=16, Deposits=32, Throws=64, Achievements=128, Swaps=256, Help=512, Dialogue=1024;
     const int Required=Story|Deltas|Buildings|Receipts|Pages|Deposits|Throws|Achievements|Swaps|Help|Dialogue;

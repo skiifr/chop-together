@@ -197,6 +197,9 @@ public partial class Plugin {
                     Count=counter==null?StoryState.NoCount:(int)counter.GetValue(data)
                 };
             }
+            uint[] parts;int[] models;
+            QuestIds(m,out parts,out models);
+            if(parts!=null){row.Parts=parts;row.Models=models;}
             state.Running.Add(row);
         }
         BoardState(state);
@@ -310,6 +313,7 @@ public partial class Plugin {
         bool same=previousStory!=null && previousStory.SequenceEqual(current);
         if(!storyFailed && now<nextStoryRefresh && same)return;
         Send(Op.Story,w=>w.Write(current));
+        foreach(var m in hostMissions.Keys)QuestStarted(m);
         // A flapping check must not crowd the reliable channel. Early sends stop
         // at 5 a second or 20 KB/s. Past that the regular pace takes over.
         if(!same)nextStoryProbe=now+Math.Max(.2f,current.Length/20480f);
@@ -427,6 +431,7 @@ public partial class Plugin {
                 // second copy on retry. Local world IDs are assigned by Unity.
                 storyInstances[row.World]=current;
                 next.Add(row.World,current);
+                if(row.Parts.Length!=0)BindQuest(current,row.Parts,row.Models);
             }
             ApplyStoryChecks(current,row.Checks);
         }

@@ -46,6 +46,10 @@ public partial class Plugin {
     // The numbers are random. Who owns which stays on the host's PC.
     int BagKey(ulong friend,IDictionary all,IDictionary special){
         var owners=new SortedDictionary<ulong,int>();
+        // Without the list the guest would get an empty bag beside their own.
+        // A lone .new file is a first list that was never finished or used.
+        if(!File.Exists(BagFile) && File.Exists(BagFile+".bak"))
+            throw new CompatibilityException("ChopBags.txt is missing. Restore ChopBags.txt.bak in the game folder.");
         if(File.Exists(BagFile))foreach(string line in File.ReadAllLines(BagFile)){
             if(line.Trim()=="" || line[0]=='#')continue;
             var parts=line.Split(' ');
@@ -72,6 +76,7 @@ public partial class Plugin {
         var guests=new List<ulong>{friend};
         EarlierGuests(guests);
         var renamed=new List<KeyValuePair<int,int>>();
+        var merged=new HashSet<int>();
         foreach(ulong id in new SortedSet<ulong>(guests)){
             if(id<=accounts || id-accounts>=int.MaxValue)continue;
             int old=-1-(int)(id-accounts);
@@ -83,8 +88,27 @@ public partial class Plugin {
             foreach(DictionaryEntry entry in all)
                 if((int)entry.Key!=old && ReferenceEquals(entry.Value,bag))throw new InvalidDataException("Guest inventory aliases another inventory");
             int next=numberOf(id);
-            // Only an old version, used again on this world, leaves two.
-            if(all.Contains(next))throw new CompatibilityException("Two bags for one friend. Load a backup of this world from before the old mod version was used.");
+            // An old version, used again on this world, gave the friend a second
+            // bag. Both hold different things, so put them together.
+            if(all.Contains(next)){
+                object into=all[next];
+                if(into==null || into.GetType()!=bag.GetType() || (int)Field(into,"inventoryID")!=next)throw new InvalidDataException("Reserved guest inventory ID conflict");
+                foreach(object other in special.Values)
+                    if(ReferenceEquals(other,into))throw new InvalidDataException("Guest inventory aliases a shared bag");
+                foreach(DictionaryEntry entry in all)
+                    if((int)entry.Key!=next && ReferenceEquals(entry.Value,into))throw new InvalidDataException("Guest inventory aliases another inventory");
+                long sum=0;
+                foreach(object part in new[]{bag,into})foreach(int item in TradeKeys(part)){
+                    int n=Amount(part,item);
+                    if(n<0)throw new InvalidDataException("Invalid guest inventory stack");
+                    sum+=n;
+                }
+                if(sum>int.MaxValue){
+                    if(id!=friend)continue; // Their own next visit reports it.
+                    throw new InvalidDataException("Guest inventory overflow");
+                }
+                merged.Add(old);
+            }
             renamed.Add(new KeyValuePair<int,int>(old,next));
         }
         int key=numberOf(friend);
@@ -94,10 +118,53 @@ public partial class Plugin {
             foreach(var row in owners)lines.Add(row.Key+" "+row.Value);
             SafeFile.Write(BagFile,lines);
         }
+        // The copy to restore must know the newest friend as well. Older
+        // versions left it one friend behind.
+        string spare=BagFile+".bak";
+        try{
+            if(!File.Exists(spare) || File.ReadAllText(spare)!=File.ReadAllText(BagFile)){
+                // The only record of an owner may be here, after a lost list.
+                var kept=new HashSet<string>(File.ReadAllLines(BagFile));
+                var gone=new List<string>();
+                if(File.Exists(spare))foreach(string line in File.ReadAllLines(spare))
+                    if(line.Trim()!="" && !line.StartsWith("#") && !kept.Contains(line))gone.Add(line);
+                if(gone.Count!=0){
+                    File.AppendAllText(BagFile+".old",string.Join("\n",gone.ToArray())+"\n");
+                    Logger.LogWarning("ChopBags.txt.old keeps "+gone.Count+" bag owners that ChopBags.txt does not have");
+                }
+                File.Copy(BagFile,spare,true);
+            }
+        }catch(Exception e){Logger.LogWarning("Copy of ChopBags.txt: "+e.GetBaseException().Message);}
         foreach(var pair in renamed){
             object bag=all[pair.Key];
+            if(merged.Contains(pair.Key)){
+                object into=all[pair.Value];
+                var journal=NewJournal();
+                try{
+                    foreach(int item in TradeKeys(bag)){
+                        int n=journal.Watch(bag,item),had=journal.Watch(into,item);
+                        Call(bag,"ChangeAmount",item,-n,false);
+                        Call(into,"ChangeAmount",item,n,false);
+                        if(Amount(bag,item)!=0 || Amount(into,item)!=had+n)throw new InvalidOperationException("Bag stacks differ");
+                    }
+                }catch(Exception error){
+                    // Both bags stay as they were, for the next try.
+                    StockFailure("Bag merge",journal,error);throw;
+                }
+                RepairTotal(into);
+                all.Remove(pair.Key);
+                Logger.LogInfo("Two guest bags of one friend put together");
+                continue;
+            }
             AccessTools.Field(bag.GetType(),"inventoryID").SetValue(bag,pair.Value);
             all.Remove(pair.Key);all.Add(pair.Value,bag);
+        }
+        if(!all.Contains(key))foreach(DictionaryEntry entry in all){
+            int number=(int)entry.Key;
+            if(number>=-1 || owners.ContainsValue(number) || entry.Value==null || (int)Prop(entry.Value,"TotalAmount")<1)continue;
+            CommerceNotice("This world has a guest bag that ChopBags.txt does not know");
+            Logger.LogWarning(note+" · the list may be on another PC or in a backup of the game folder");
+            break;
         }
         return key;
     }

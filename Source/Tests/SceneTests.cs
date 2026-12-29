@@ -95,7 +95,9 @@ public partial class Plugin:Component {
     }
     partial class Log{
         public int rejected;
+        public Func<string,bool> quiet;
         public void LogWarning(string message){
+            if(quiet!=null && quiet(message))return;
             if(message.StartsWith("Drop rejected:"))return;
             if(message.StartsWith("Placement rejected: ")){rejected++;return;}
             throw new Exception(message);
@@ -106,11 +108,12 @@ public partial class Plugin:Component {
         public uint id;
         public int asset;
         public uint GetWorldObjectID(){return id;}
+        public List<WorldObject> childWorldObjects=new List<WorldObject>();
         public Scene worldObjectService=new Scene();
     }
     class Player:Component{public WorldObject WorldObject{get{return GetComponent<WorldObject>();}}}
     class StackItem:Component{public static bool throwSet;int n;public int Amount{get{return n;}set{n=value;if(throwSet)throw new Exception("amount listener");}}}
-    class Storage:Component{}
+    class Storage:Component{public Bag inventory=new Bag();}
     class Machine:Component{}
     class Product {public GameObject[] outputGameObject=new[]{Make(9,0)};}
     partial class Item:Component{}
@@ -199,6 +202,7 @@ public partial class Plugin:Component {
     }
     void Send(Op op,Action<BinaryWriter> write){
         if(op==Op.BuildSite){sitePackets.Enqueue(Encode(write));return;}
+        if(op==Op.Use){uses.Enqueue(Encode(write));return;}
         if(op!=Op.Scene && op!=Op.Drag)throw new Exception("Unexpected message");
         outbox.Enqueue(Encode(write));
     }
@@ -272,6 +276,55 @@ public partial class Plugin:Component {
         g.CloseScene();h.CloseScene();
         Assert(BeginDespawn(guest,replacement.gameObject,ref token) && token==null && g.retiredNative.Count==0 &&
             g.latestSpawn==0,"solo play bypasses guard and scene reset clears retired IDs");
+    }
+    // A quest that starts during the visit brings its own objects, detached and
+    // with native IDs that differ between the two PCs.
+    static void QuestTests(){
+        var h=new Plugin(true);var g=new Plugin(false);
+        h.questType=g.questType=typeof(Mission);
+        Func<Plugin,uint,WorldObject> start=(peer,first)=>{
+            var quest=Make(9,first);quest.Add<Mission>();
+            var root=(WorldObject)quest.GetComponent(typeof(WorldObject));
+            foreach(int asset in new[]{4,1,9,2}){
+                var part=(WorldObject)Make(asset,++first).GetComponent(typeof(WorldObject));
+                root.childWorldObjects.Add(part);peer.registry[part.id]=part;
+            }
+            peer.registry[root.id]=root;return root;
+        };
+        self=h;var a=start(h,500);Spawned(a);
+        var tree=a.childWorldObjects[0];var crate=a.childWorldObjects[1];
+        Assert(a.childWorldObjects.All(x=>h.NetworkId(x)>Dynamic && h.Lookup(h.NetworkId(x))==x),"objects of a quest that starts during the visit get shared names at once");
+        // The guest has not heard of the quest yet.
+        tree.GetComponent<Health>().CurrentHealth=7;HealthResult(tree.GetComponent<Health>(),7,0);crate.transform.position=new Vector3(4,5,6);
+        ((Scene)h.world).DestroyInstance(a.childWorldObjects[2].gameObject);h.Pump(g,1);
+        uint[] names;int[] models;
+        h.QuestIds(a.GetComponent<Mission>(),out names,out models);
+        Assert(names.Length==4 && names[2]==0 && names[0]==h.NetworkId(tree) && models[0]==4 && models[3]==2,"the start message names what is left of the quest, in prefab order");
+        self=g;var b=start(g,300);Spawned(b);
+        Assert(g.NetworkId(b.childWorldObjects[0])==301,"before that the guest only has its own native IDs");
+        g.BindQuest(b.GetComponent<Mission>(),names,models);
+        Assert(g.sceneMiss==0,"nothing about these objects is sent before the guest can know them");
+        self=h;h.QuestStarted(a.GetComponent<Mission>());h.QuestStarted(a.GetComponent<Mission>());
+        Assert(h.journal.Count==4,"their present state is sent once");
+        h.Pump(g,2);self=g;
+        Assert(new[]{0,1,3}.All(i=>g.NetworkId(b.childWorldObjects[i])==h.NetworkId(a.childWorldObjects[i]) && g.Lookup(names[i])==b.childWorldObjects[i]) && !b.childWorldObjects[2],
+            "both PCs name the same quest objects alike, and one that is already gone goes on the guest too");
+        Assert(b.childWorldObjects[0].GetComponent<Health>().CurrentHealth==7 && b.childWorldObjects[1].transform.position.y==5,"damage and moves from before the guest had them arrive");
+        self=h;((Scene)h.world).DestroyInstance(tree.gameObject);h.Pump(g,3);
+        Assert(!b.childWorldObjects[0],"a later removal reaches the guest's copy");
+        // The removal can arrive before the message that starts the quest.
+        self=h;var c=start(h,600);Spawned(c);h.QuestIds(c.GetComponent<Mission>(),out names,out models);
+        ((Scene)h.world).DestroyInstance(c.childWorldObjects[0].gameObject);h.Pump(g,4);
+        self=g;var d=start(g,400);g.BindQuest(d.GetComponent<Mission>(),names,models);
+        Assert(!d.childWorldObjects[0] && g.Lookup(names[1])==d.childWorldObjects[1],"an object removed in the meantime does not come back");
+        int warned=0;g.Logger.quiet=m=>{warned++;return m.StartsWith("Quest objects differ");};
+        var e=start(g,700);models[1]=77;g.BindQuest(e.GetComponent<Mission>(),names,models);
+        g.BindQuest(e.GetComponent<Mission>(),names.Take(2).ToArray(),models.Take(2).ToArray());
+        Assert(warned==2 && e.childWorldObjects.All(x=>x && !g.ids.ContainsKey(x)),"a quest with other objects is left alone");
+        self=h;var saved=start(h,800);h.QuestIds(saved.GetComponent<Mission>(),out names,out models);
+        Assert(names==null && models==null,"a quest from the save keeps its native IDs");
+        h.CloseScene();g.CloseScene();
+        Assert(h.questSent.Count==0,"the next visit starts without old quests");
     }
     static void JoinDuringBuild(){
         var h=new Plugin(true);
@@ -761,6 +814,24 @@ public partial class Plugin:Component {
             Assert(g.flights.Count==(smooth?1:0) && mine.velocity.x==3 && body.velocity.x==3,"accepted throw keeps its speed, smoothing "+smooth);
         }
         g.smooth=true;body.velocity=new Vector3();
+        // The host's copy falls while the next pose is late.
+        now+=1;Time.unscaledTime=now;self=g;drag.IsDragging=true;pair[1].transform.position=new Vector3(2,1,0);mine.velocity=new Vector3();
+        g.SceneTick(now);g.Deliver(h);
+        Assert(pair[0].transform.position.y==1 && h.draggable[pair[0].GetComponent<Drag>()].guestUntil>now,"guest holds the item on the host");
+        pair[0].transform.position=new Vector3(2,-5,0);body.velocity=new Vector3(0,-3,0);
+        self=g;pair[1].transform.position=new Vector3(2.5f,1,0);mine.velocity=new Vector3(3,0,0);
+        drag.IsDragging=false;now+=.06f;Time.unscaledTime=now;g.SceneTick(now);g.Deliver(h);
+        Assert(pair[0].transform.position.x==2.5f && pair[0].transform.position.y==1 && body.velocity.x==3 && h.journal.Last().flies,"a held item that sank on the host still follows the guest and flies");
+        h.Pump(g,now);g.flights.Clear();h.journal.Clear();body.velocity=mine.velocity=new Vector3();
+        // The same, but now something stands where the guest had it.
+        now+=1;Time.unscaledTime=now;self=g;drag.IsDragging=true;pair[1].transform.position=new Vector3(2,1,0);
+        g.SceneTick(now);g.Deliver(h);
+        pair[0].transform.position=new Vector3(2,-1,0);body.velocity=new Vector3(0,-3,0);
+        self=g;pair[1].transform.position=new Vector3(2.5f,1,0);drag.IsDragging=false;now+=.06f;Time.unscaledTime=now;g.SceneTick(now);
+        Physics.overlap=new GameObject().Add<BoxCollider>();g.Deliver(h);Physics.overlap=null;
+        Assert(pair[0].transform.position.y==-1 && body.velocity.y==-3,"a refused move leaves the host's item where it fell");
+        h.Pump(g,now);g.flights.Clear();h.journal.Clear();body.velocity=mine.velocity=new Vector3();
+        pair[0].transform.position=pair[1].transform.position=new Vector3(2.5f,1,0);
         // The guest held it first, so its release is accepted, but not thrown.
         self=g;drag.IsDragging=true;now+=1;Time.unscaledTime=now;pair[1].transform.position=new Vector3(2,1,0);g.SceneTick(now);g.Deliver(h);
         var other=pair[0].GetComponent<Drag>();self=h;other.IsDragging=true;
@@ -1115,6 +1186,7 @@ public partial class Plugin:Component {
         CrowdedMotionTests();
         RepairTests();
         JoinDuringBuild();
+        QuestTests();HeldItemTests();
         LifecycleTests();
         var h=new Plugin(true);var g=new Plugin(false);
         var drop=(WorldObject)Make(1,9).GetComponent(typeof(WorldObject));

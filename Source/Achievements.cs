@@ -26,7 +26,8 @@ public partial class Plugin {
     // past list to the guest's Steam account. The lock lasts until a restart,
     // like the save lock. A destroyed plugin must not lift it either.
     static bool AllowAchievement(){
-        return ReferenceEquals(self,null) || !self.guestLock || self.sharingAchievement;
+        if(ReferenceEquals(self,null))return !guestOrphan;
+        return !self.guestLock || self.sharingAchievement;
     }
     static object AchievementValue(object service,int id){
         var type=AccessTools.Method(service.GetType(),"Unlock").GetParameters()[0].ParameterType;

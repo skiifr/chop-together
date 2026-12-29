@@ -16,12 +16,15 @@ internal sealed class StoryState {
         internal int Asset;
         internal float[] Pose=new float[6];
         internal Check[] Checks;
+        // The quest's own objects, for one that started after the guest's save.
+        internal uint[] Parts=new uint[0];
+        internal int[] Models=new int[0];
     }
     internal readonly List<Mission> Running=new List<Mission>();
     internal HashSet<int> Recipes,Items,Unlocked,Available;
     internal const int NoCount=int.MinValue;
     // A young world already runs over 100, most of them in the background.
-    const int MaxBytes=500*1024,MaxMissions=512,MaxChecks=128,MaxIds=4096;
+    const int MaxBytes=500*1024,MaxMissions=512,MaxChecks=128,MaxParts=1024,MaxIds=4096;
     static void Require(bool valid){
         if(!valid)throw new InvalidDataException("Invalid story snapshot");
     }
@@ -51,6 +54,9 @@ internal sealed class StoryState {
                 foreach(var c in m.Checks){
                     w.Write(c.Solved);w.Write(c.Count);w.Write(c.Id);
                 }
+                Require(m.Parts.Length<=MaxParts && m.Parts.Length==m.Models.Length);
+                w.Write((ushort)m.Parts.Length);
+                for(int i=0;i<m.Parts.Length;i++){w.Write(m.Parts[i]);w.Write(m.Models[i]);}
             }
             WriteSet(w,Recipes);WriteSet(w,Items);WriteSet(w,Unlocked);WriteSet(w,Available);
             Require(output.Length<=MaxBytes);
@@ -72,6 +78,9 @@ internal sealed class StoryState {
                 Require(b<=1);
                 m.Checks[j]=new Check{Solved=b==1,Count=count,Id=r.ReadUInt64()};
             }
+            length=r.ReadUInt16();Require(length<=MaxParts);
+            m.Parts=new uint[length];m.Models=new int[length];
+            for(int j=0;j<length;j++){m.Parts[j]=r.ReadUInt32();m.Models[j]=r.ReadInt32();}
             state.Running.Add(m);
         }
         state.Recipes=ReadSet(r);state.Items=ReadSet(r);state.Unlocked=ReadSet(r);state.Available=ReadSet(r);

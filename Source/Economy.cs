@@ -365,7 +365,18 @@ public partial class Plugin {
         return false;
     }
     static bool ConfirmStack(object __instance){
-        if(!Guest){BeginMove();return true;}
+        if(!Guest){
+            try{
+                // The game always moves at least one. The friend may have taken
+                // the last one while this window was open.
+                if(self && self.Playing && Amount(Field(__instance,"sourceInventory"),(int)Prop(Field(__instance,"itemPrefab"),"ItemID"))<1){
+                    self.MoveNotice("Already taken");
+                    try{Call(__instance,"Hide");}catch(Exception e){self.Logger.LogWarning(e.GetBaseException().Message);}
+                    return false;
+                }
+            }catch(Exception e){return FallbackMove(e);}
+            BeginMove();return true;
+        }
         try{
             int selected;
             if(!int.TryParse((string)Prop(Field(__instance,"inputField"),"text"),out selected) || selected<1){
@@ -542,6 +553,14 @@ public partial class Plugin {
         }
         return costs;
     }
+    // Such a site would also use up what the host carries.
+    bool SharesHostBag(Component store){
+        var auto=splitBags?store.GetComponent(siteCrafter):null;
+        if(!auto)return false;
+        var station=Field(auto,"crafter") as Component;
+        var inputs=station?Prop(station,"InputInventories") as IList:null;
+        return inputs==null || inputs.Contains(hostPack);
+    }
     bool AuthorizedBuild(Component station,Bin target,List<BuildLine> lines){
         var auto=target.Owner.GetComponent(siteCrafter);
         if(!auto || (Field(auto,"crafter") as Component)!=station || (Field(auto,"inventory") as Component)!=target.Owner)return false;
@@ -584,7 +603,7 @@ public partial class Plugin {
             var station=Station((uint)b,dst.Asset);
             if(!station || !dst.Owner || dst.Owner.gameObject!=station.gameObject ||
                Despawning(dst.Owner) ||
-               Field(dst.Owner,"inventory")!=dst.Inventory || !(Vector3.Distance(remote,dst.Owner.transform.position)<=12))return false;
+               Field(dst.Owner,"inventory")!=dst.Inventory || !InReach(dst.Owner))return false;
             int count=Rules.Count(r,64);
             if(count==0 || r.BaseStream.Length-r.BaseStream.Position!=16*count)return false;
             object from=PartnerBag,to=dst.Inventory;
@@ -658,7 +677,7 @@ public partial class Plugin {
         if(available!=r.ReadInt32() || bagEpoch!=r.ReadInt32() ||
            !Rules.Transfer(a,b,n,available,(int)Prop(destination,"TotalAmount")))return false;
         var box=a==-2?dst:src;
-        if(!box.Owner || Despawning(box.Owner) || Vector3.Distance(remote,box.Owner.transform.position)>12 ||
+        if(!box.Owner || Despawning(box.Owner) || !InReach(box.Owner) ||
            Field(box.Owner,"inventory")!=box.Inventory)return false;
         if(r.BaseStream.Position!=r.BaseStream.Length ||
            (a==-2 && box.Owner.GetComponent(siteCrafter)))return false;

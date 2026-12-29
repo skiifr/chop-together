@@ -39,8 +39,8 @@ public partial class Plugin {
     // The guest's own Join click covers one session. StopWorld ends it.
     Wire joinConsent;
     string cancelledLoad;
-    // A session ended while its native load may still be running. Only that
-    // world opening and closing again, or a restart, proves the load is over.
+    // A session ended while its native load may still be running. That world
+    // closing again, the main menu coming back, or a restart ends it.
     bool abandonedLoad;
     // A native load the guest flow did not start, until it opens or the game
     // returns to its main menu. The old menu can stay visible meanwhile.
@@ -127,6 +127,9 @@ public partial class Plugin {
         "Service.WorldObject.WorldObjectServiceImpl Unregister Gone",
         "WorldObjects.Items.ItemActions.SpawnObjectAtHitPosition Use PlaceRequest",
         "WorldObjects.Items.ItemActions.ChangePlayerInventory Use PlacementDebit",
+        "WorldObjects.Items.ItemActions.ChangeTargetInventory Use HeldEffect",
+        "WorldObjects.Items.ItemActions.ChangePlayerHealth Use HeldEffect",
+        "WorldObjects.Items.ItemActions.ChangePlayerStatValue Use HeldEffect",
         "WorldObjects.SpawnOnChangeHealth OnHealthChanged HostTick FinishedPiece",
         "WorldObjects.SpawnOnDestroy OnWorldObjectDestroy HostTick FinishedPiece",
         "WorldObjects.OnTrigger_StartMission TriggerEnter SharedTrigger",
@@ -172,6 +175,9 @@ public partial class Plugin {
     static void EndFastLoad(){
         if(!self)return;
         self.soloLoading=false;self.RestoreLoadBudget();
+        // The game enters the main menu only after the load state has returned.
+        // A load cancelled before it read the save ends here, without a world.
+        if(!self.inWorld && !self.loadingGuest)self.abandonedLoad=false;
     }
     static void BeginFastLoad(){
         if(!self)return;
@@ -519,6 +525,7 @@ public partial class Plugin {
                 case Op.Tool:ok=FreshPose && HostTool(r);break;
                 case Op.Drop:ok=FreshPose && HostDrop(r);break;
                 case Op.Place:ok=FreshPose && HostPlace(r);break;
+                case Op.Use:ok=FreshPose && HostUse(r);break;
                 case Op.Move: ok=FreshPose && HostMove(r);break;
                 case Op.Buy:HostBuy(r);return;
                 case Op.BuildDeposit:ok=FreshPose && HostBuildDeposit(r);break;
@@ -539,6 +546,7 @@ public partial class Plugin {
                     ActionFeedback(result,ok?1:2);
                     note=result+(ok?" accepted":" rejected");
                     if(result==Op.BuildDeposit)DepositReply(ok);
+                    if(result==Op.Use)UseReply(ok);
                     if(result==Op.Trade || result==Op.Drop)TradeReply(result,ok);
                     if(result==Op.Move){
                         if(ok)RestoreStorage();

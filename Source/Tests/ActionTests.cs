@@ -80,13 +80,16 @@ public partial class Plugin{
         public int count=3,second=5,debits;
         public bool throwDebit;
         public int repairs;
+        public int TotalAmount{get{return unchecked(count+second);}}
         public bool shortDebit,throwOnSecond;
+        public Action<int> after;
         public void ChangeAmount(int id,int delta,bool sold){
             if(delta<0){
                 debits++;
                 if(shortDebit || (throwOnSecond && debits==2))delta=-1;
             }
             if(id==2)second+=delta;else count+=delta;
+            if(after!=null)after(delta);
             if(delta<0 && throwDebit)throw new InvalidOperationException("debit listener");
             if(delta<0 && throwOnSecond && debits==2)throw new InvalidOperationException("partial debit");
         }
@@ -102,6 +105,96 @@ public partial class Plugin{
     class Tool:Component{public int delta=-2,boostingStat=0;public Kind changeType=Kind.Other;}
     class Place:Component{public GameObject[] prefabs;public Vector2 scale=new Vector2{x=1,y=1};public bool alignRotationToSurfaceNormal=false;}
     class Cost:Component{public int deltaAmount=-2;public Item itemPrefab;}
+    class Credit:Component{public int deltaAmount=1;public Item itemPrefab;}
+    class Hand:Component{public Item item;}
+    class Vital:Component{
+        public int used;
+        public void Use(GameObject player,GameObject target,ref RaycastHit hit){if(HeldEffect(this))used++;}
+    }
+    class Boost:Vital{}
+    readonly Queue<byte[]> uses=new Queue<byte[]>();
+    bool sharedBag;
+    bool SharesHostBag(Component store){return sharedBag;}
+    object depositInventory;
+    bool depositConsumed;
+    static void HeldItemTests(){
+        float clock=Time.unscaledTime;
+        var h=new Plugin(true);var g=new Plugin(false);
+        foreach(var p in new[]{h,g}){
+            p.toolType=typeof(Tool);p.costType=typeof(Cost);p.placeType=typeof(Place);p.creditType=typeof(Credit);
+            p.vitalType=typeof(Vital);p.boostType=typeof(Boost);p.heldType=typeof(Hand);
+        }
+        g.vitalType=h.vitalType=typeof(Vital);
+        var item=new GameObject().Add<Item>();
+        var eat=new GameObject();eat.Add<Cost>().itemPrefab=item;((Cost)eat.parts[0]).deltaAmount=-1;var food=eat.Add<Vital>();
+        var put=new GameObject();put.Add<Cost>().itemPrefab=item;((Cost)put.parts[0]).deltaAmount=-1;put.Add<Credit>().itemPrefab=item;
+        var place=new GameObject();place.Add<Cost>().itemPrefab=item;place.Add<Place>();
+        item.actions=new[]{eat,put,place};
+        g.player.gameObject.Add<Hand>().item=item;
+        ((Scene)h.world).food=item;
+        var pot=Make(2,30);var copy=Make(2,30);
+        h.registry[30u]=pot.GetComponent(h.woType);g.registry[30u]=copy.GetComponent(g.woType);
+        var stock=h.bins[-2].Inventory;var own=g.bins[-2].Inventory;
+        var inside=((Storage)pot.GetComponent(typeof(Storage))).inventory;inside.count=0;
+        // The order in which the game runs one action of a held item.
+        Action<GameObject,GameObject> use=(action,target)=>{
+            self=g;Time.unscaledTime+=1;var hit=new RaycastHit();
+            foreach(var part in action.parts){
+                if(part is Cost){if(PlacementDebit(part,target))own.count--;}
+                else if(part is Credit){if(HeldEffect(part))((Storage)target.GetComponent(typeof(Storage))).inventory.count++;}
+                else if(part is Vital)((Vital)part).Use(g.player.gameObject,target,ref hit);
+            }
+        };
+        Func<bool> answer=()=>{
+            self=h;bool ok;
+            using(var r=new BinaryReader(new MemoryStream(g.uses.Dequeue()))){ok=h.HostUse(r);if(ok && r.BaseStream.Position!=r.BaseStream.Length)throw new Exception("Trailing bytes");}
+            self=g;g.UseReply(ok);return ok;
+        };
+        use(eat,null);
+        Assert(own.count==3 && food.used==0 && g.uses.Count==1,"eating asks the host first, without food taken or health gained");
+        Assert(answer() && stock.count==2 && food.used==1,"the host takes one from the guest's bag, then the guest gets its effect once");
+        g.UseReply(true);
+        Assert(food.used==1,"an unexpected answer has no effect");
+        stock.count=0;use(eat,null);
+        Assert(!answer() && stock.count==0 && food.used==1,"food the guest no longer has cannot heal");
+        stock.count=3;use(put,copy);
+        Assert(own.count==3 && ((Storage)copy.GetComponent(typeof(Storage))).inventory.count==3 && g.uses.Count==1,"putting an item in changes neither inventory on the guest");
+        Assert(answer() && stock.count==2 && inside.count==1 && !h.movingItems && h.depositInventory==null,"the host moves exactly one item from the guest's bag into the target");
+        use(put,null);
+        Assert(g.uses.Count==0,"nothing is asked without a target that holds items");
+        self=g;Time.unscaledTime+=1;PlacementDebit(place.parts[0],copy);
+        Assert(g.uses.Count==0 && g.heldUses.Count==0,"placing keeps its own request");
+        Func<int,uint,int,bool> ask=(index,id,asset)=>{self=h;Time.unscaledTime+=1;return h.HostUse(StreamOf(w=>{w.Write(h.bagEpoch);w.Write(1);w.Write(index);w.Write(id);w.Write(asset);}));};
+        Assert(!ask(1,0,0) && !ask(0,30,2) && !ask(1,30,4) && !ask(1,31,2) && !ask(2,30,2) && !ask(9,30,2) && stock.count==2 && inside.count==1,
+            "wrong target, wrong item kind, placing and unknown actions are refused");
+        var side=pot.GetComponent(typeof(BoxCollider)) as BoxCollider;var near=side.bounds;
+        side.bounds=new Bounds{center=new Vector3(50,0,0),size=new Vector3(1,1,1)};
+        pot.transform.position=new Vector3(50,0,0);bool far=ask(1,30,2);pot.transform.position=new Vector3();side.bounds=near;
+        h.destroying.Add(h.registry[30u] as Component);bool leaving=ask(1,30,2);h.destroying.Clear();
+        Assert(!far && !leaving && stock.count==2,"a target out of reach or about to disappear takes nothing");
+        Assert(ask(1,30,2) && !h.HostUse(StreamOf(w=>{w.Write(h.bagEpoch);w.Write(1);w.Write(1);w.Write(30u);w.Write(2);})) && stock.count==1,"two uses in the same moment count once");
+        ((Cost)put.parts[0]).deltaAmount=1;bool minted=ask(1,30,2);((Cost)put.parts[0]).deltaAmount=-1;
+        ((Credit)put.parts[1]).deltaAmount=-1;bool pulled=ask(1,30,2);((Credit)put.parts[1]).deltaAmount=1;
+        Assert(!minted && !pulled && stock.count==1 && inside.count==2,"an action can neither give the guest items nor take from the target");
+        h.Logger.quiet=m=>m.StartsWith("Item use ");
+        inside.after=n=>{if(n>0)throw new InvalidOperationException("listener");};
+        Assert(!ask(1,30,2) && stock.count==1 && inside.count==2 && !h.movingItems,"a failed transfer returns the item");
+        inside.after=n=>{if(n>0){h.depositConsumed=true;inside.count-=3;throw new InvalidOperationException("after planting");}};
+        Assert(ask(1,30,2) && stock.count==0 && inside.count==0 && !h.depositConsumed,"an item the recipe has used is not returned");
+        // Each of these fails before or inside the transfer.
+        inside.after=null;stock.count=3;inside.count=1;
+        h.sharedBag=true;bool shared=ask(1,30,2);h.sharedBag=false;
+        inside.second=int.MaxValue-1;bool full=ask(1,30,2);inside.second=5;
+        Assert(!shared && !full && stock.count==3 && inside.count==1,"a site that also uses the host's bag and a container that is full take nothing");
+        stock.after=n=>{if(n<0)h.destroying.Add(h.registry[30u] as Component);};
+        bool vanished=ask(1,30,2);stock.after=null;h.destroying.Clear();
+        Assert(!vanished && stock.count==3 && inside.count==1,"a target that disappears before it got the item costs nothing");
+        ((Credit)put.parts[1]).deltaAmount=3;inside.shortDebit=true;inside.after=n=>{if(n>0)throw new InvalidOperationException("listener");};
+        h.Logger.quiet=m=>m.StartsWith("Item use ") || m.StartsWith("Stock r");
+        bool half=ask(1,30,2);inside.after=null;inside.shortDebit=false;((Credit)put.parts[1]).deltaAmount=1;
+        Assert(!half && inside.count==2 && stock.count==2,"nothing is refunded while the target keeps part of it");
+        h.CloseScene();g.CloseScene();Time.unscaledTime=clock;
+    }
     partial class Item{
         public bool isSellable=true;
         public bool CanWield{get{return false;}}
@@ -113,7 +206,9 @@ public partial class Plugin{
         public bool multi,differentItems,throwAfterSpawn;
         public Collider obstructionAfterSpawn;
         public WorldObject created;
+        public Item food;
         public Item GetItemPrefab(int id){
+            if(food!=null)return food;
             var item=(Item)Make(1,0).GetComponent(typeof(Item));
             var action=new GameObject();item.actions=new[]{action};
             action.Add<Tool>();action.Add<Place>().prefabs=new[]{Make(2,0)};

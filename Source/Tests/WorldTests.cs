@@ -164,6 +164,14 @@ class WorldTests {
         Check(cue.State==2 && cue.Until>5 && cue.Until<6,"rejection expires and ignores unmatched success");
         cue.Update(0,7);cue.Update(1,8);
         Check(cue.State==1 && cue.Until==8.75f,"new action confirms after prior rejection");
+        Action<int,int> ask=(size,expected)=>{
+            int seen=0;
+            Deliver(g,h,g.Write(Op.Use,w=>w.Write(new byte[size])),(op,r)=>{if(op==Op.Use)seen++;});
+            if(seen!=expected)throw new Exception("item use framing "+size);
+        };
+        ask(19,0);ask(21,0);ask(20,1);
+        Deliver(h,g,h.Write(Op.Use,w=>w.Write(new byte[20])),never);
+        Check(true,"item use travels only from guest to host and only at its exact size");
         int stories=0;
         var progress=h.Write(Op.Story,w=>w.Write(121));
         Deliver(h,g,progress,(op,r)=>{if(op==Op.Story && r.ReadInt32()==121)stories++;});

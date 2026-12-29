@@ -471,7 +471,7 @@ public class StartupTests {
         if(File.Exists(Path.Combine(temp,gone[0])) || kept.Any(f=>!File.Exists(Path.Combine(temp,f))))throw new Exception("Wrong leftover files deleted");
         Console.WriteLine("PASS only the mod's own old world copies are deleted");
         Directory.Delete(temp,true);
-        if(count!=93 || loads!=7 || guarded!=10 || manual!=1 || craft!=1 || !(bool)type.GetField("motionEnabled",flags).GetValue(instance))
+        if(count!=96 || loads!=7 || guarded!=10 || manual!=1 || craft!=1 || !(bool)type.GetField("motionEnabled",flags).GetValue(instance))
             throw new Exception("Incomplete startup "+count+" registrations, "+craft+" craft. "+type.GetField("status",flags).GetValue(instance));
         TestPages(type,instance,flags);
         Console.WriteLine("PASS Awake dry run, "+count+" registrations including one paired Craft hook and integrated motion");

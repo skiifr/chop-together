@@ -339,6 +339,10 @@ public partial class Plugin {
         furnitureType=game.GetType("WorldObjects.PlaceableFurniture",true);
         placeType=game.GetType("WorldObjects.Items.ItemActions.SpawnObjectAtHitPosition",true);
         costType=game.GetType("WorldObjects.Items.ItemActions.ChangePlayerInventory",true);
+        creditType=game.GetType("WorldObjects.Items.ItemActions.ChangeTargetInventory",true);
+        vitalType=game.GetType("WorldObjects.Items.ItemActions.ChangePlayerHealth",true);
+        boostType=game.GetType("WorldObjects.Items.ItemActions.ChangePlayerStatValue",true);
+        questType=game.GetType("Service.Mission.Mission",true);
         toolType=game.GetType("WorldObjects.Items.ItemActions.ChangeTargetHealth",true);
         heldType=game.GetType("WorldObjects.Player.CurrentItem",true);
         var service=game.GetType("Service.WorldObject.WorldObjectServiceImpl",true);
@@ -411,7 +415,8 @@ public partial class Plugin {
         destroying.Clear();retiredNative.Clear();checkpointObjects.Clear();latestSpawn=0;
         recording=false;world=null;assets=null;registry=null;indexDirty=true;
         glides.Clear();settling.Clear();settleQueue.Clear();localBuilds.Clear();journal.Clear();unpublished.Clear();products.Clear();finished.Clear();waiting.Clear();births.Clear();ids.Clear();replicas.Clear();tracked.Clear();watching.Clear();
-        cursor=sceneMiss=0;serial=Dynamic;scanTime=nextTool=nextPlacement=nextHostDrop=nextGuestDrop=0;
+        cursor=sceneMiss=0;serial=Dynamic;scanTime=nextTool=nextPlacement=nextHostDrop=nextGuestDrop=nextUse=0;
+        heldUses.Clear();questSent.Clear();unheard.Clear();
         draggable.Clear();activeDrags.Clear();shared.Clear();recent.Clear();flights.Clear();lastRelease=0;
         dragCredits=4;lastDragCheck=0;compactAt=4096;
     }
@@ -725,10 +730,88 @@ public partial class Plugin {
             try{self.RememberBuild(__result);}catch(Exception e){self.Logger.LogWarning(e.Message);}
             return;
         }
+        if(self && self.recording && self.wire!=null && self.wire.Host && __result && self.questType!=null && __result.GetComponent(self.questType)){
+            try{self.NameQuest(__result);}catch(Exception e){self.Logger.LogWarning("Quest objects: "+e.GetBaseException().Message);}
+        }
         if(self && self.recording && self.wire.Host && __result && self.waiting.Add(__result)){
             if(self.placementSpawns!=null)self.placementSpawns.Add(__result);
             else self.births.Enqueue(__result);
         }
+    }
+    // A quest prefab brings its own objects. Awake detaches them, and each PC
+    // gives them its own native IDs. The order in the prefab is the same on
+    // both, so the host names them in that order and the guest binds its copies.
+    Type questType;
+    // Quests that started in this session, and whether the guest has been told
+    // the present state of their objects.
+    readonly Dictionary<Component,bool> questSent=new Dictionary<Component,bool>();
+    // Names the guest has not heard yet. Nothing about them is sent until then,
+    // apart from a removal, which the guest remembers.
+    readonly HashSet<uint> unheard=new HashSet<uint>();
+    List<Component> QuestObjects(Component quest){
+        var all=new List<Component>();
+        foreach(object part in (IEnumerable)Field(quest.GetComponent(woType),"childWorldObjects"))all.Add((Component)part);
+        return all;
+    }
+    void NameQuest(Component wo){
+        questSent[wo.GetComponent(questType)]=false;
+        foreach(var part in QuestObjects(wo)){
+            if(!part || ids.ContainsKey(part) || waiting.Contains(part) || destroying.Contains(part))continue;
+            uint id=++serial;
+            ids[part]=id;replicas[id]=part;indexDirty=true;unheard.Add(id);
+            if(part.GetComponent(dragType) || part.GetComponent(collectType) || part.GetComponent<Rigidbody>())Watch(part,id);
+        }
+    }
+    // Zero stands for an object that is gone. Both lists are null for a quest
+    // that came with the save, where the native IDs already match.
+    void QuestIds(Component quest,out uint[] names,out int[] models){
+        names=null;models=null;
+        if(!questSent.ContainsKey(quest))return;
+        var parts=QuestObjects(quest);
+        names=new uint[parts.Count];models=new int[parts.Count];
+        for(int i=0;i<parts.Count;i++){
+            uint id=0;
+            if(parts[i] && !destroying.Contains(parts[i]))ids.TryGetValue(parts[i],out id);
+            names[i]=id;
+            if(id!=0)models[i]=Model(parts[i]);
+        }
+    }
+    // After the message that starts the quest. Anything that happened to its
+    // objects before that reached a guest who did not have them yet.
+    void QuestStarted(Component quest){
+        bool sent;
+        if(!questSent.TryGetValue(quest,out sent) || sent)return;
+        questSent[quest]=true;
+        foreach(var part in QuestObjects(quest)){
+            uint id;
+            if(!part || !ids.TryGetValue(part,out id))continue;
+            unheard.Remove(id);
+            if(destroying.Contains(part))continue;
+            var hp=part.GetComponent(healthType);
+            if(hp)journal.Enqueue(new SceneChange{op=Change.Health,id=id,asset=Model(part),health=Math.Max(0,(int)getHealth.Invoke(hp,null))});
+            foreach(var row in tracked)if(ReferenceEquals(row.obj,part))MotionSample(row,Time.unscaledTime);
+        }
+    }
+    void BindQuest(Component quest,uint[] names,int[] models){
+        var parts=QuestObjects(quest);
+        bool same=parts.Count==names.Length;
+        for(int i=0;same && i<names.Length;i++)same=names[i]==0 || (parts[i] && Model(parts[i])==models[i]);
+        if(!same){Logger.LogWarning("Quest objects differ. Rejoin if they do not respond.");return;}
+        bool prior=replaying;replaying=true;
+        try{
+            for(int i=0;i<names.Length;i++){
+                var part=parts[i];uint id=names[i];
+                if(!part)continue;
+                if(id==0 || sceneTombs.ContainsKey(id)){
+                    AccessTools.Method(world.GetType(),"DestroyInstance",new[]{typeof(GameObject)}).Invoke(world,new object[]{part.gameObject});
+                    continue;
+                }
+                if(ids.ContainsKey(part) || replicas.ContainsKey(id))continue;
+                ids[part]=id;replicas[id]=part;indexDirty=true;
+                CacheBuildSite(part,id);
+                if(part.GetComponent(dragType))Watch(part,id);
+            }
+        }finally{replaying=prior;}
     }
     // Some recipe outputs are plain world objects. Track their real spawns
     // even when they lack health, a storage bin or a pickup component.
@@ -751,7 +834,7 @@ public partial class Plugin {
     // mission, respawner, trigger or nested storage, belongs to other code.
     static readonly HashSet<string> dressing=new HashSet<string>{"ObjectMaterial","FMODObjectSize","StudioEventEmitter",
         "AudioFeedback","FMODRandomDelayedOneshots","ShowHandGesture","Description","Useable","OpenShopUI",
-        "UniversalAdditionalLightData","CanvasScaler","GraphicRaycaster","Image","TextMeshProUGUI","UIFetchLoca"};
+        "UniversalAdditionalLightData","AnimatedMover","PhysicsMover","CanvasScaler","GraphicRaycaster","Image","TextMeshProUGUI","UIFetchLoca"};
     bool FinishedScenery(GameObject prefab){
         var root=prefab?prefab.GetComponent(woType):null;
         if(!root || prefab.GetComponent(healthType) || prefab.GetComponent(itemType) || prefab.GetComponent(collectType) ||
@@ -970,7 +1053,7 @@ public partial class Plugin {
         // A release may have written the body earlier in this same Update.
         v.refresh=now+2f+.01f*(v.id%150);
         ScenePose(v.obj,out v.pos,out v.rot);
-        journal.Enqueue(new SceneChange{op=Change.Motion,id=v.id,asset=v.asset,pos=v.pos,angles=v.rot.eulerAngles});
+        if(!unheard.Contains(v.id))journal.Enqueue(new SceneChange{op=Change.Motion,id=v.id,asset=v.asset,pos=v.pos,angles=v.rot.eulerAngles});
     }
     // The first holder wins. If the host grabs an item the guest already holds,
     // put it back where the guest has it, after the game's own drag moved it.
@@ -1293,16 +1376,37 @@ public partial class Plugin {
         float now=Time.unscaledTime;
         Tracked moved;
         draggable.TryGetValue(d,out moved);
+        bool lifted=false;Vector3 fallen=new Vector3(),fall=new Vector3();Quaternion tilt=new Quaternion();
         bool hostHolds=moved!=null?moved.held():(bool)Prop(d,"IsDragging"),guestFirst=moved!=null && now<moved.guestUntil;
         if(moved!=null){
             if(hostHolds)ShareHold(moved,now);
             KeepGuestHolds();
+            // The host's copy keeps falling between two poses. Once it touched
+            // uneven ground, no path from there was free any more and the item
+            // stuck. Go on from the last accepted pose, which was free.
+            if(guestFirst && !hostHolds && Loose(NetworkId(wo),wo)){
+                ScenePose(wo,out fallen,out tilt);lifted=true;
+                var falling=wo.GetComponent<Rigidbody>();
+                if(falling)fall=falling.velocity;
+                wo.transform.SetPositionAndRotation(moved.guestPos,moved.guestRot);
+                MoveReplica(wo,moved.guestPos,moved.guestRot);
+                SetSpeed(wo,new Vector3());
+            }
             if(release!=0)moved.guestUntil=0; // Even a refused release ends the hold.
         }
         var t=wo.transform;
         if(Vector3.Distance(t.position,remote)>10 || Vector3.Distance(pos,remote)>10 ||
            Vector3.Distance(pos,t.position)>4 || (hostHolds && !guestFirst) ||
            !AllowDragCheck() || !ClearFootprint(wo.gameObject,pos,Quaternion.Euler(angles),0,true)){
+#if CT_HARNESS
+            Logger.LogInfo("Drag refused · release "+release+" object "+t.position+" to "+pos+" friend "+remote+" credits "+dragCredits+
+                " held "+hostHolds+" clear "+ClearFootprint(wo.gameObject,pos,Quaternion.Euler(angles),0,true)+" end "+ClearFootprint(wo.gameObject,pos,Quaternion.Euler(angles),0,false));
+#endif
+            if(lifted){
+                // Something may stand there by now.
+                wo.transform.SetPositionAndRotation(fallen,tilt);
+                MoveReplica(wo,fallen,tilt);SetSpeed(wo,fall);
+            }
             // Reassert a rejected drop immediately. Drag-in-progress guests
             // ignore the correction until they release their own local hold.
             Vector3 current;Quaternion turn;

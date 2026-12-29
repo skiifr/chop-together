@@ -44,6 +44,8 @@ public partial class Plugin{
     }
     class AutoCrafter:Component{public List<SiteAction> recipeActions=new List<SiteAction>();}
     class Mission:MonoBehaviour{}
+    class AnimatedMover:MonoBehaviour{}
+    class PhysicsMover:MonoBehaviour{}
     class ObjectMaterial:MonoBehaviour{}
     class PieceSpawn{public GameObject prefab;}
     class SpawnOnDestroy:Component{public PieceSpawn[] spawns;}
@@ -78,6 +80,9 @@ public partial class Plugin{
             var wo=finish(broken(prefab),made);int before=h.ids.Count;h.Pump(g,4);
             Assert(h.ids.Count==before && !h.ids.ContainsKey(wo) && h.finished.Count==0,message);
         };
+        var lift=Slab();lift.Add<AnimatedMover>();lift.Add<PhysicsMover>();
+        var cabin=finish(broken(lift),Slab(810));h.Pump(g,3.5f);
+        Assert(g.Lookup(h.NetworkId(cabin)),"a finished elevator reaches the guest with its moving cabin");
         var mission=Slab();mission.Add<Mission>();skipped("a piece with its own mission stays with the story sync",mission,Slab(803));
         var temporary=Slab();((WorldObject)temporary.GetComponent(typeof(WorldObject))).serializeWorldObject=false;skipped("unsaved debris stays local",temporary,Slab(804));
         skipped("an invisible helper stays on the host",Make(9,0),Make(9,805));

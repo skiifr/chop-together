@@ -107,7 +107,7 @@ public partial class Plugin {
         ulong id=missedPeer;missedPeer=0;
         if(id!=invites.Id)PickFriend(id);
         // The room was only believed so far. Joining it checks its real owner.
-        if(missedRoom!=0)invites.JoinRoom(missedRoom,now);
+        if(missedRoom!=0)invites.JoinRoom(missedRoom,now,true);
         else invites.Accepted=true;
     }
     // All commands share the same partner and menu checks. The peer on
@@ -218,7 +218,7 @@ public partial class Plugin {
             bool allowJoin=!inWorld && !player && steam==null && !soloLoading;
             if(invites!=null){
                 invites.CanJoin=allowJoin;
-                WantedTick(now,allowJoin);
+                if(actionQueued!="stop")WantedTick(now,allowJoin);
                 ResumeJoin(now,allowJoin);
                 if(invites.Joining && allowJoin && atMenu && page!=MenuPage.Lobby)openLobby=true;
             }

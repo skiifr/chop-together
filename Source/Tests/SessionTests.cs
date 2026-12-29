@@ -130,6 +130,11 @@ public partial class Plugin:Component {
     bool HostDrop(BinaryReader r){return false;}
     bool HostTool(BinaryReader r){return false;}
     bool HostPlace(BinaryReader r){return false;}
+    bool HostUse(BinaryReader r){return false;}
+    void UseReply(bool ok){}
+    // The solid part of a large site can be near while its pivot is far away.
+    bool wallNearby;
+    bool InReach(Component c){return wallNearby || Vector3.Distance(remote,c.transform.position)<=12;}
     uint NetworkId(Component c){return Id(c);}
     class BuildMarker:Component{public Machine crafter;public Storage inventory;}
     class SitePair:BuildMarker{public Machine machine;}
@@ -445,8 +450,8 @@ public partial class Plugin:Component {
         public Bag sourceInventory,targetInventory;
         public StorageItem itemPrefab;
         public Title inputField=new Title{text="2"};
-        public bool closed;
-        public void Hide(){closed=true;}
+        public bool closed,stuck;
+        public void Hide(){if(stuck)throw new InvalidOperationException("window");closed=true;}
     }
     static void StorageTests(Plugin h,Plugin g,Action step){
         var bag=g.bag.inventory;var chest=g.box.inventory;
@@ -470,6 +475,15 @@ public partial class Plugin:Component {
         Assert(bag.TotalAmount==5 && chest.TotalAmount==1 && h.box.inventory.TotalAmount==1,"picked quantity withdraws from same chest");
         Assert(!OpenStack(ui,chest,bag,item),"single item bypasses slider");EndMove();pump();
         Assert(bag.TotalAmount==6 && chest.TotalAmount==0 && h.box.inventory.TotalAmount==0,"single-item withdrawal");
+        // The guest takes the last ones while the host still chooses an amount.
+        h.Select();
+        var hostPicker=new Picker{sourceInventory=h.box.inventory,targetInventory=h.bag.inventory,itemPrefab=item};
+        Assert(!ConfirmStack(hostPicker) && hostPicker.closed && h.move==null,"host cannot take an item that is already gone");
+        hostPicker.stuck=true;
+        Assert(!ConfirmStack(hostPicker) && h.move==null,"nor when the window fails to close");hostPicker.stuck=false;
+        h.box.inventory.ChangeAmount(44,1,false);hostPicker.closed=false;
+        Assert(ConfirmStack(hostPicker) && !hostPicker.closed,"host keeps the native transfer while stock remains");EndMove();
+        h.box.inventory.ChangeAmount(44,-1,false);g.Select();
         g.bins[42].Token=0;
         Assert(!MoveWhole(ui,row) && g.pendingMove!=null && ui.targetName.text.Contains("Waiting"),"wait for fresh host token on both-stack UI");EndMove();
         StorageClosed(ui);
@@ -480,7 +494,13 @@ public partial class Plugin:Component {
         h.bins[42].Dirty=true;h.nextState=0;pump();
         Assert(g.pendingMove==null && bag.TotalAmount==0 && chest.TotalAmount==6 && h.box.inventory.TotalAmount==6 && ui.targetName.text=="Chester","queued stack sent after sync with no double debit");
         row.Inventory=chest;
+        h.box.transform.position=new Vector3(220,0,0);
+        MoveWhole(ui,row);EndMove();pump();
+        Assert(bag.TotalAmount==0 && h.box.inventory.TotalAmount==6 && g.note=="Move rejected","a container out of reach gives nothing");
+        h.wallNearby=true;
         Assert(!MoveWhole(ui,row),"withdraw all");EndMove();pump();
+        Assert(bag.TotalAmount==6,"a wide container works at its nearest solid part");
+        h.wallNearby=false;h.box.transform.position=new Vector3();
         Assert(bag.TotalAmount==6 && chest.TotalAmount==0 && h.box.inventory.TotalAmount==0,"backpack and host chest reconciled");
         row.Inventory=bag;ui.allow=false;
         Assert(!MoveWhole(ui,row) && g.note=="Item restricted","native sell restrictions retained");EndMove();ui.allow=true;
@@ -759,6 +779,11 @@ public partial class Plugin:Component {
         Assert(g.note.Contains("stopped") && h.box.inventory.TotalAmount==0 && pouch.GetAmount(101)==4 &&
                pouch.GetAmount(102)==2 && h.bag.inventory.GetAmount(101)==0,
                "throwing site listener restores host site and guest bag only");
+        self=h;var usual=h.machine._inputInventories;
+        Assert(!h.SharesHostBag(h.box),"a site with its own store takes held items");
+        h.machine._inputInventories=new[]{h.box.inventory,(Bag)h.hostPack};
+        Assert(h.SharesHostBag(h.box) && !h.SharesHostBag(h.machine),"a site that also takes from the host's bag is told apart");
+        h.machine._inputInventories=usual;g.Select();
         g.bins[42].Token=0;
         Assert(!BuildDeposit(ui,ref result) && !result && g.pendingMove!=null && g.pendingMove.build.Count==2 &&
                g.box.inventory.TotalAmount==0,"guest queues both materials without speculative deposit");
@@ -782,9 +807,14 @@ public partial class Plugin:Component {
                pouch.GetAmount(101)==2 && g.bag.inventory.GetAmount(101)==2,
                "queued guest deposit after final craft cannot lose parts into a disappearing site");
         h.deferredObject=null;
+        h.box.transform.position=new Vector3(220,0,0);
+        BuildDeposit(ui,ref result);pump();
+        Assert(h.box.inventory.GetAmount(101)==0 && pouch.GetAmount(101)==2 && g.note.Contains("stopped"),"a site that is out of reach takes nothing");
+        h.wallNearby=true;
         BuildDeposit(ui,ref result);pump();
         Assert(h.box.inventory.GetAmount(101)==2 && pouch.GetAmount(101)==0 && g.note.Contains("accepted"),
-            "valid partial deposit works without all ingredients");
+            "valid partial deposit works without all ingredients, at a wall whose pivot is 220 m away");
+        h.wallNearby=false;h.box.transform.position=new Vector3();
         pouch.ChangeAmount(101,2,false);pouch.ChangeAmount(102,2,false);h.nextState=0;pump();
         int completions=0;bool paidBeforeCompletion=false;
         h.box.inventory.changed=(id,n)=>{
@@ -1492,10 +1522,16 @@ public partial class Plugin:Component {
         older.Disconnect();
         // The list is lost: nobody may receive a bag by guessing.
         string list=File.ReadAllText(older.BagFile);File.Delete(older.BagFile);
+        Assert(File.ReadAllText(older.BagFile+".bak")==list,"the copy to restore knows every friend");
+        var missing=new Plugin(true);missing.bag.inventories[key]=new Bag(key);bool told=false;
+        try{missing.AttachGuestBag();}catch(CompatibilityException ex){told=ex.Message.Contains("ChopBags.txt.bak");}
+        Assert(told && missing.pouch==null && missing.bag.inventories.Count==1 && !File.Exists(missing.BagFile),"a missing list with a copy beside it stops the visit instead of handing out an empty bag");
+        missing.Disconnect();File.Delete(older.BagFile+".bak");
         var lost=new Plugin(true);lost.bag.inventories[key]=new Bag(key);lost.bag.inventories[key].ChangeAmount(44,7,false);
         lost.AttachGuestBag();
         Assert(((Bag)lost.pouch).TotalAmount==0 && lost.bag.inventories[key].TotalAmount==7 && lost.bag.inventories[key].inventoryID==key,
             "without the list every bag stays as it is and the guest gets an empty one");
+        Assert(lost.commerceNotice=="This world has a guest bag that ChopBags.txt does not know","the host is told about a bag nobody owns");
         lost.Disconnect();
         foreach(string bad in new[]{"","# only a header\n",lost.partnerId+" 12",lost.partnerId+" x","1 -5\n2 -5",list+"\n"+lost.partnerId}){
             File.WriteAllText(lost.BagFile,bad);
@@ -1505,10 +1541,56 @@ public partial class Plugin:Component {
             hurt.Disconnect();
         }
         File.WriteAllText(lost.BagFile,list);
-        var twice=new Plugin(true);twice.bag.inventories[key]=new Bag(key);twice.bag.inventories[mine]=new Bag(mine);bool both=false;
-        try{twice.AttachGuestBag();}catch(CompatibilityException){both=true;}
-        Assert(both && twice.bag.inventories.Count==2 && twice.bag.inventories[mine].inventoryID==mine,"an old and a new bag of one friend are never mixed up");
+        var twice=new Plugin(true);twice.bag.inventories[key]=new Bag(key);twice.bag.inventories[mine]=new Bag(mine);
+        twice.bag.inventories[key].ChangeAmount(44,7,false);twice.bag.inventories[mine].ChangeAmount(44,2,false);twice.bag.inventories[mine].ChangeAmount(555,1,false);
+        twice.AttachGuestBag();
+        Assert(ReferenceEquals(twice.pouch,twice.bag.inventories[key]) && twice.bag.inventories.Count==1 && twice.commerceNotice==null &&
+            ((Bag)twice.pouch).GetAmount(44)==9 && ((Bag)twice.pouch).GetAmount(555)==1 && ((Bag)twice.pouch).TotalAmount==10,"an old and a new bag of one friend become one, with everything in it");
         twice.Disconnect();
+        var torn=new Plugin(true);torn.bag.inventories[key]=new Bag(key);torn.bag.inventories[mine]=new Bag(mine);
+        torn.bag.inventories[key].ChangeAmount(44,7,false);torn.bag.inventories[mine].ChangeAmount(44,2,false);torn.bag.inventories[mine].ChangeAmount(555,1,false);
+        torn.bag.inventories[key].throwAfter=555;bool broke=false;
+        try{torn.AttachGuestBag();}catch(System.Reflection.TargetInvocationException){broke=true;}
+        Assert(broke && torn.pouch==null && torn.bag.inventories[key].TotalAmount==7 && torn.bag.inventories[mine].TotalAmount==3 && torn.bag.inventories[mine].GetAmount(44)==2,
+            "a merge that fails half-way leaves both bags as they were");
+        torn.AttachGuestBag();
+        Assert(((Bag)torn.pouch).TotalAmount==10 && ((Bag)torn.pouch).GetAmount(44)==9,"trying again counts nothing twice");
+        torn.Disconnect();
+        var mixed=new Plugin(true);mixed.bag.inventories[key]=mixed.bag.inventories[900]=new Bag(key);mixed.bag.inventories[mine]=new Bag(mine);
+        mixed.bag.inventories[mine].ChangeAmount(44,2,false);bool twin=false;
+        try{mixed.AttachGuestBag();}catch(InvalidDataException){twin=true;}
+        Assert(twin && mixed.bag.inventories[mine].TotalAmount==2 && mixed.bag.inventories[900].TotalAmount==0,"nothing is merged into a bag that is listed twice");
+        mixed.Disconnect();
+        Assert(File.Exists(lost.BagFile+".old"),"an older list beside a newer copy keeps the newer owners");File.Delete(lost.BagFile+".old");
+        // Version 0.5.0 left the copy one friend behind.
+        File.WriteAllText(lost.BagFile+".bak","# old copy\n");
+        var fresh=new Plugin(true);fresh.AttachGuestBag();fresh.Disconnect();
+        Assert(File.ReadAllText(lost.BagFile+".bak")==File.ReadAllText(lost.BagFile),"an outdated copy is brought up to date");
+        Assert(!File.Exists(lost.BagFile+".old"),"nothing is set aside when no owner would be lost");
+        File.WriteAllText(lost.BagFile+".bak","# before the loss\n"+(absentGuest+9)+" -777\n");
+        File.SetAttributes(lost.BagFile+".bak",FileAttributes.ReadOnly);
+        var locked=new Plugin(true);locked.AttachGuestBag();
+        Assert(locked.pouch!=null,"a copy that cannot be written keeps nobody out");locked.Disconnect();
+        File.SetAttributes(lost.BagFile+".bak",FileAttributes.Normal);File.Delete(lost.BagFile+".old");
+        var after=new Plugin(true);after.AttachGuestBag();after.Disconnect();
+        Assert(File.ReadAllText(lost.BagFile+".old")==(absentGuest+9)+" -777\n" && File.ReadAllText(lost.BagFile+".bak")==File.ReadAllText(lost.BagFile),"an owner known only to the copy is set aside before it is replaced");
+        File.Delete(lost.BagFile+".old");
+        // A list that was never finished was never used either.
+        File.Delete(lost.BagFile);File.Delete(lost.BagFile+".bak");File.WriteAllText(lost.BagFile+".new","# half");
+        var first=new Plugin(true);first.AttachGuestBag();
+        Assert(first.pouch!=null && File.Exists(first.BagFile),"an unfinished first list does not lock the host out");
+        first.Disconnect();File.WriteAllText(lost.BagFile,list);
+        int absent=int.Parse(list.Split('\n').Single(x=>x.StartsWith(absentGuest+" ")).Split(' ')[1]);
+        var rich=new Plugin(true);rich.bag.inventories[absent]=new Bag(absent);rich.bag.inventories[theirs]=new Bag(theirs);
+        rich.bag.inventories[absent].ChangeAmount(44,int.MaxValue,false);rich.bag.inventories[theirs].ChangeAmount(44,1,false);
+        rich.AttachGuestBag();
+        Assert(rich.pouch!=null && rich.bag.inventories[theirs].GetAmount(44)==1,"bags of an absent friend that do not fit together keep nobody else out");
+        rich.Disconnect();
+        var heavy=new Plugin(true);heavy.bag.inventories[key]=new Bag(key);heavy.bag.inventories[mine]=new Bag(mine);bool both=false;
+        heavy.bag.inventories[key].ChangeAmount(44,int.MaxValue,false);heavy.bag.inventories[mine].ChangeAmount(44,1,false);
+        try{heavy.AttachGuestBag();}catch(InvalidDataException){both=true;}
+        Assert(both && heavy.bag.inventories.Count==2 && heavy.bag.inventories[mine].GetAmount(44)==1,"two bags too large for one stay as they are");
+        heavy.Disconnect();
         var shared=new Plugin(true);shared.bag.inventories[theirs]=shared.bag.specialInventories[0];bool alias=false;
         try{shared.AttachGuestBag();}catch(InvalidDataException){alias=true;}
         Assert(alias && shared.bag.inventories.ContainsKey(theirs),"a shared bag is never renamed");

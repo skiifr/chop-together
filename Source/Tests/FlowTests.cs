@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 using UnityEngine;
 using Steamworks;
 namespace BepInEx { static class Paths { public static string GameRootPath; } }
-class FlowTests { public static void Main(){Plugin.RunFlow();Plugin.RunDropIn();Plugin.RunJoin();Plugin.RunMissed();Plugin.RunStuck();Plugin.RunSolo();Plugin.RunFriends();Plugin.RunSteamClicks();} }
+class FlowTests { public static void Main(){Plugin.RunFlow();Plugin.RunDropIn();Plugin.RunJoin();Plugin.RunMissed();Plugin.RunStuck();Plugin.RunSolo();Plugin.RunFriends();Plugin.RunSteamClicks();Plugin.RunLateNews();} }
 public partial class Plugin {
     class Pause:Component {}
     enum MenuPage { Game,Lobby }
@@ -344,6 +344,16 @@ public partial class Plugin {
             g.Select();SteamUser.current=guestId;Leaving();g.player=null;run(10);
             g.Guarded(0x76);run(40);
             Assert(g.loadingGuest,"joining works after that world is left");
+            // Cancelled before the game read the save. It returns to the menu
+            // without any world, and nothing is left to wait for.
+            g.Guarded(0x77);run(5);
+            Assert(g.abandonedLoad,"cancelling the load blocks another join at first");
+            g.Select();EndFastLoad();
+            Assert(!g.abandonedLoad && g.guestLock,"the main menu proves that the cancelled load is over, saving stays off");
+            run(20);g.Guarded(0x76);run(40);
+            Assert(g.loadingGuest,"joining works again without a restart");
+            g.Select();EndFastLoad();
+            Assert(g.loadingGuest && !g.abandonedLoad,"a load that still belongs to the session is left alone");
             // Cancel between the world opening and its player appearing.
             g.Select();Entered();g.Guarded(0x77);
             Assert(Guest,"cancelled world is isolated before its player appears");

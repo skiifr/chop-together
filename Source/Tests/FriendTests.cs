@@ -191,14 +191,71 @@ public partial class Plugin {
             Assert(book.Allowed(5) && !book.Allowed(6) && !book.Blocked(6) && new FriendBook(file,2).Allowed(11),"friend answers are saved, the other account keeps its own");
             book.Saw(21);book=new FriendBook(file,1);
             Assert(book.Seen.Contains(21UL) && book.Seen.Contains(6UL) && !book.Allowed(21) && !book.Blocked(21) && !book.All().Contains(21),"an earlier friend is remembered for their bag, not approved");
-            using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None)){
-                bool failed=false;try{book.Set(6,true);}catch(IOException){failed=true;}catch(UnauthorizedAccessException){failed=true;}
-                Assert(failed && !book.Allowed(6),"an answer that could not be saved does not count");
-            }
-            Assert(PeerProfile.Gap("Sam",PeerProfile.ModVersion)==null && PeerProfile.Gap("Sam",PeerProfile.ModVersion+".0")==null && PeerProfile.Gap("Sam","0.4.256")!=null && PeerProfile.Gap("Sam","")=="Sam needs to update Chop Together to "+PeerProfile.ModVersion &&
+            // A folder in the way fails on every system. Linux can replace an open file.
+            File.Delete(file+".new");Directory.CreateDirectory(file+".new");
+            bool failed=false;try{book.Set(6,true);}catch(IOException){failed=true;}catch(UnauthorizedAccessException){failed=true;}
+            Assert(failed && !book.Allowed(6),"an answer that could not be saved does not count");
+            Directory.Delete(file+".new");
+            Assert(PeerProfile.Gap("Sam",PeerProfile.ModVersion)==null && PeerProfile.Gap("Sam",PeerProfile.ModVersion+(PeerProfile.ModVersion.Split('.').Length<4?".0":""))==null && PeerProfile.Gap("Sam","0.4.256")!=null && PeerProfile.Gap("Sam","")=="Sam needs to update Chop Together to "+PeerProfile.ModVersion &&
                 PeerProfile.Gap("Sam","0.4.10.5").StartsWith("Sam needs") && PeerProfile.Gap("Sam","99.0.0.0")=="Update your Chop Together to 99.0.0.0 to join Sam",
                 "version message names who must update");
         }finally{File.Delete(file);File.Delete(file+".bak");File.Delete(file+".new");}
+    }
+    // Steam tells the other side late, or the lobby changed in the meantime.
+    public static void RunLateNews(){
+        var path=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"));
+        ResetSteam();
+        Plugin h=new Plugin(true),g=new Plugin(false),k=new Plugin(false);
+        try{
+            var menu=MenuStub();
+            string home=Path.Combine(path,"host");Directory.CreateDirectory(home);
+            File.WriteAllText(Path.Combine(home,"ChopPartner.txt"),guestId.ToString());
+            h.SetupFriend(home,menu);g.SetupFriend(Path.Combine(path,"guest"),menu);k.SetupFriend(Path.Combine(path,"third"),menu,thirdId);
+            h.Book.Set(guestId,true);h.Book.Set(thirdId,true);
+            Action<int> run=n=>{while(n-->0){Time.unscaledTime+=.1f;h.Guarded();g.Guarded();k.Guarded();}};
+            run(60);
+            Assert(h.wire!=null && h.partnerId==guestId,"host waits for the friend who came last");
+            // Steam still shows the world that the other friend has just left.
+            Action<bool> shown=on=>SteamFriends.values[thirdId+"/connect"]=on?"+ct_join "+thirdId:"";
+            k.Order("friend",hostId);
+            for(int i=0;i<20;i++){shown(true);run(1);}
+            Assert(h.partnerId==guestId && h.asking==0,"a friend whose own world is shown as open is not let in yet");
+            shown(false);run(30);
+            Assert(h.partnerId==thirdId && k.loadingGuest,"their one request still counts when Steam catches up");
+            k.Select();SteamUser.current=thirdId;k.Disconnect();Entered();Leaving();k.guestLock=false;run(60);
+            // A world that stays open keeps no request alive.
+            h.Select();h.door.Clear();h.stillOpen.Clear();shown(true);h.door.Knock(thirdId);
+            for(int i=0;i<90;i++){shown(true);run(1);}
+            Assert(h.door.Take().Count==0,"a request from a friend who keeps hosting is dropped");
+            shown(false);
+            Action<ulong,ulong> lobby=(from,room)=>Callback<GameLobbyJoinRequested_t>.Notify(guestId,
+                new GameLobbyJoinRequested_t{m_steamIDFriend=new CSteamID(from),m_steamIDLobby=new CSteamID(room)});
+            Action<ulong> direct=from=>Callback<GameRichPresenceJoinRequested_t>.Notify(guestId,
+                new GameRichPresenceJoinRequested_t{m_steamIDFriend=new CSteamID(from),m_rgchConnect="+ct_join "+from});
+            Action gone=()=>{CallResult<LobbyEnter_t>.handler(new LobbyEnter_t{m_ulSteamIDLobby=88,m_EChatRoomEnterResponse=2},false);};
+            // One join waits at the menu, then the player clicks another friend.
+            direct(thirdId);run(20);
+            Assert(g.wire!=null && !g.wire.Paired && g.partnerId==thirdId,"guest waits for a friend who does not answer");
+            direct(hostId);run(80);
+            Assert(g.partnerId==hostId && g.loadingGuest,"Join Game on another friend replaces the waiting join");
+            // F8 in the same moment as a click cancels both.
+            g.Select();SteamUser.current=guestId;g.Disconnect();Entered();Leaving();g.guestLock=false;run(60);
+            direct(thirdId);run(20);direct(hostId);SteamUser.current=guestId;g.Guarded(0x77);run(80);
+            Assert(g.wire==null && g.wanted==0 && !g.loadingGuest,"F8 also drops a click from the same moment");
+            direct(hostId);run(80);
+            direct(thirdId);run(10);
+            Assert(g.partnerId==hostId && g.loadingGuest,"a click cannot interrupt a world that is loading");
+            g.Select();SteamUser.current=guestId;g.Disconnect();Entered();Leaving();g.guestLock=false;run(60);
+            SteamMatchmaking.protocol="choptogether-world-5";SteamFriends.values[hostId+"/ct_lobby"]="88";
+            SteamMatchmaking.joining=0;lobby(hostId,88);run(3);gone();run(60);
+            Assert(SteamMatchmaking.joining==88 && g.wire==null,"a lobby that refuses a fresh click starts nothing");
+            g.player=new Player{extra=g.bag};g.Select();Entered();run(40);lobby(hostId,88);run(5);
+            Assert(g.missedPeer==hostId && g.missedRoom==88,"lobby click in an own world is remembered");
+            SteamMatchmaking.joining=0;g.Select();SteamUser.current=guestId;Leaving();g.player=null;run(20);
+            Assert(SteamMatchmaking.joining==88 && g.wire==null,"the remembered lobby is tried first");
+            gone();run(80);
+            Assert(g.partnerId==hostId && g.loadingGuest,"when that lobby is gone, the friend's world is joined directly");
+        }finally{RestoreSteam(path,h,g,k);}
     }
     // Everything the guest can click in Steam, for a friend who is not the last one.
     public static void RunSteamClicks(){
