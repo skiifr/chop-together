@@ -1,0 +1,11 @@
+refs/
+dist/
+bin/
+obj/
+*.sav
+*.log
+*.pdb
+*.dll
+*.exe
+*.zip
+Chop*.txt*
