@@ -9,7 +9,11 @@
 > [!IMPORTANT]
 > This is a beta. Back up your saves and start with a world you can afford to lose. Unofficial fan mod, not affiliated with or supported by the game's developer.
 
-![The guest fells a birch in the host's world](docs/images/felling.jpg)
+| Chop together | Trade |
+| --- | --- |
+| ![Host and guest chop the same birch until it falls, seen through the host's eyes](docs/images/felling.gif) | ![The host trades a stone axe for the guest's apple](docs/images/trading.gif) |
+
+<sub>Filmed in the real game with version 0.5.1, running host and guest on one PC. Positions and light were staged. It does not show a Steam session between two PCs.</sub>
 
 ## Features
 
